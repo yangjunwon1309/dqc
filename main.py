@@ -28,10 +28,13 @@ flags.DEFINE_integer('seed', 0, 'Random seed.')
 flags.DEFINE_string('env_name', 'humanoidmaze-giant-navigate-v0', 'Environment (dataset) name.')
 flags.DEFINE_string('dataset_dir', None, 'Dataset directory.')
 flags.DEFINE_string('ogbench_dataset_path', None, 'Fixed OGBench training NPZ (optional).')
-flags.DEFINE_enum('task_mode', 'goal', ['goal', 'single'], 'Goal-conditioned or fixed-task singletask training.')
+flags.DEFINE_enum('task_mode', 'goal', ['goal', 'single', 'robomimic'], 'Goal-conditioned, fixed-task, or robomimic training.')
 flags.DEFINE_enum('critic_mode', 'td', ['td', 'graph'], 'TD bootstrap or fixed graph targets.')
 flags.DEFINE_string('graph_targets', None, 'GraphCritic targets.npz/JSON pair for graph critic training.')
 flags.DEFINE_string('graph_dataset_id', None, 'Expected dataset ID recorded in graph target metadata.')
+flags.DEFINE_string('robomimic_task', None, 'robomimic task name: can or square.')
+flags.DEFINE_string('robomimic_dataset_path', None, 'Optional MH low_dim HDF5 path.')
+flags.DEFINE_string('bc_weights', None, 'Optional row-aligned graph-advantage actor weights (.npy/.json).')
 flags.DEFINE_integer('dataset_replace_interval', 1000, 'Dataset replace interval.')
 flags.DEFINE_integer('num_datasets', None, 'Number of datasets to use.')
 flags.DEFINE_integer('dataset_size', None, 'Size of the dataset.')
@@ -176,64 +179,103 @@ def main(_):
 
     # Set up environment and dataset.
     config = FLAGS.agent
-    if FLAGS.ogbench_dataset_path is not None and FLAGS.dataset_dir is not None:
-        raise ValueError('choose either --ogbench_dataset_path or --dataset_dir')
-    if FLAGS.ogbench_dataset_path is not None:
-        datasets = [FLAGS.ogbench_dataset_path]
-    elif FLAGS.dataset_dir is None:
-        datasets = [None]
-    elif FLAGS.dataset_dir.endswith('npz'):
-        # Dataset file.
-        datasets = [FLAGS.dataset_dir]
-    else:
-        # Dataset directory.
-        datasets = [file for file in sorted(glob.glob(f'{FLAGS.dataset_dir}/*.npz')) if '-val.npz' not in file]
-    
-    if FLAGS.num_datasets is not None:
-        datasets = datasets[:FLAGS.num_datasets]
-    
-    dataset_idx = 0
-    env, train_dataset, val_dataset = make_ogbench_env_and_datasets(
-        FLAGS.env_name, dataset_path=datasets[0], compact_dataset=True, add_info=True
-    )
-    eval_env = make_ogbench_env_and_datasets(
-        FLAGS.env_name, dataset_path=datasets[0], compact_dataset=True, env_only=True
-    )
-    if FLAGS.dataset_size is not None:
-        train_dataset = {k: v[:FLAGS.dataset_size] for k, v in train_dataset.items()}
-
-    if FLAGS.task_mode == 'single' and 'singletask' not in FLAGS.env_name:
-        raise ValueError('--task_mode=single requires an OGBench singletask environment')
-    _validate_graph_target_level(config, FLAGS.critic_mode)
-    if FLAGS.critic_mode == 'graph':
-        if FLAGS.task_mode != 'single':
-            raise ValueError('--critic_mode=graph currently requires --task_mode=single')
-        if len(datasets) != 1:
-            raise ValueError('graph-target DQC requires one fixed OGBench dataset file')
-        targets = _attach_graph_targets(
-            train_dataset,
-            FLAGS.graph_targets,
-            FLAGS.graph_dataset_id,
-            FLAGS.env_name,
-            int(config['backup_horizon']),
-            float(config['discount']),
-            dataset_path=datasets[0],
+    robomimic_data = None
+    if FLAGS.task_mode == 'robomimic':
+        if FLAGS.ogbench_dataset_path is not None or FLAGS.dataset_dir is not None:
+            raise ValueError('robomimic mode does not accept OGBench dataset paths')
+        from utils.robomimic import (
+            attach_bc_weights,
+            attach_graph_targets,
+            load_robomimic_fields,
+            make_robomimic_env,
         )
-        _validate_graph_target_level(config, FLAGS.critic_mode, target_h=targets.h)
-        print({
-            'graph_target_kind': targets.kind,
-            'graph_target_h': targets.h,
-            'graph_target_gamma': targets.discount_gamma,
-            'graph_target_dataset_id': targets.dataset_id,
-            'graph_target_valid_fraction': float(np.mean(targets.valid)),
-            'graph_target_loss_mask_fraction': float(np.mean(targets.loss_mask)),
-        }, flush=True)
-    elif FLAGS.graph_targets is not None or FLAGS.graph_dataset_id is not None:
-        raise ValueError('--graph_targets/--graph_dataset_id require --critic_mode=graph')
+        task = FLAGS.robomimic_task or FLAGS.env_name.split('-')[0]
+        if task not in ('can', 'square') or FLAGS.env_name != f'{task}-mh-low_dim':
+            raise ValueError('--env_name must be can-mh-low_dim or square-mh-low_dim in robomimic mode')
+        if FLAGS.dataset_size is not None:
+            raise ValueError('--dataset_size is not supported for aligned robomimic graph/weight artifacts')
+        train_data, robomimic_data = load_robomimic_fields(task, FLAGS.robomimic_dataset_path)
+        if FLAGS.critic_mode == 'graph':
+            if FLAGS.graph_targets is None:
+                raise ValueError('--critic_mode=graph requires --graph_targets')
+            if FLAGS.graph_dataset_id not in (None, robomimic_data.dataset_id):
+                raise ValueError('--graph_dataset_id does not match the active robomimic dataset')
+            target_meta = attach_graph_targets(
+                train_data, FLAGS.graph_targets, robomimic_data.dataset_id,
+                horizon=int(config['backup_horizon']), gamma=float(config['discount']),
+            )
+            _validate_graph_target_level(config, FLAGS.critic_mode, target_h=int(target_meta['h']))
+        elif FLAGS.graph_targets is not None or FLAGS.graph_dataset_id is not None:
+            raise ValueError('--graph_targets/--graph_dataset_id require --critic_mode=graph')
+        if FLAGS.bc_weights is not None:
+            attach_bc_weights(train_data, FLAGS.bc_weights, robomimic_data.dataset_id)
+        if config.get('bc_weight_mode', 'none') == 'graph_adv' and 'bc_weight' not in train_data:
+            raise ValueError("--agent.bc_weight_mode=graph_adv requires --bc_weights")
+        if config.get('bc_weight_mode', 'none') == 'none' and FLAGS.bc_weights is not None:
+            raise ValueError('--bc_weights requires --agent.bc_weight_mode=graph_adv')
+        env = make_robomimic_env(task, seed=FLAGS.seed)
+        train_dataset = train_data
+        val_dataset = None
+        datasets = [None]
+        dataset_idx = 0
+        eval_env = env
+    else:
+        if FLAGS.bc_weights is not None:
+            raise ValueError('--bc_weights is available only in robomimic mode')
+        if FLAGS.ogbench_dataset_path is not None and FLAGS.dataset_dir is not None:
+            raise ValueError('choose either --ogbench_dataset_path or --dataset_dir')
+        if FLAGS.ogbench_dataset_path is not None:
+            datasets = [FLAGS.ogbench_dataset_path]
+        elif FLAGS.dataset_dir is None:
+            datasets = [None]
+        elif FLAGS.dataset_dir.endswith('npz'):
+            datasets = [FLAGS.dataset_dir]
+        else:
+            datasets = [file for file in sorted(glob.glob(f'{FLAGS.dataset_dir}/*.npz')) if '-val.npz' not in file]
+        if FLAGS.num_datasets is not None:
+            datasets = datasets[:FLAGS.num_datasets]
+        dataset_idx = 0
+        env, train_dataset, val_dataset = make_ogbench_env_and_datasets(
+            FLAGS.env_name, dataset_path=datasets[0], compact_dataset=True, add_info=True
+        )
+        eval_env = make_ogbench_env_and_datasets(
+            FLAGS.env_name, dataset_path=datasets[0], compact_dataset=True, env_only=True
+        )
+        if FLAGS.dataset_size is not None:
+            train_dataset = {k: v[:FLAGS.dataset_size] for k, v in train_dataset.items()}
+
+        if FLAGS.task_mode == 'single' and 'singletask' not in FLAGS.env_name:
+            raise ValueError('--task_mode=single requires an OGBench singletask environment')
+        _validate_graph_target_level(config, FLAGS.critic_mode)
+        if FLAGS.critic_mode == 'graph':
+            if FLAGS.task_mode != 'single':
+                raise ValueError('--critic_mode=graph currently requires --task_mode=single')
+            if len(datasets) != 1:
+                raise ValueError('graph-target DQC requires one fixed OGBench dataset file')
+            targets = _attach_graph_targets(
+                train_dataset,
+                FLAGS.graph_targets,
+                FLAGS.graph_dataset_id,
+                FLAGS.env_name,
+                int(config['backup_horizon']),
+                float(config['discount']),
+                dataset_path=datasets[0],
+            )
+            _validate_graph_target_level(config, FLAGS.critic_mode, target_h=targets.h)
+            print({
+                'graph_target_kind': targets.kind,
+                'graph_target_h': targets.h,
+                'graph_target_gamma': targets.discount_gamma,
+                'graph_target_dataset_id': targets.dataset_id,
+                'graph_target_valid_fraction': float(np.mean(targets.valid)),
+                'graph_target_loss_mask_fraction': float(np.mean(targets.loss_mask)),
+            }, flush=True)
+        elif FLAGS.graph_targets is not None or FLAGS.graph_dataset_id is not None:
+            raise ValueError('--graph_targets/--graph_dataset_id require --critic_mode=graph')
 
     config.critic_mode = FLAGS.critic_mode
     train_dataset = Dataset.create(**train_dataset)
-    val_dataset = Dataset.create(**val_dataset)
+    val_dataset = Dataset.create(**val_dataset) if val_dataset is not None else None
 
     print(train_dataset.keys())
     print(train_dataset.size)
@@ -301,17 +343,18 @@ def main(_):
             train_logger.log(train_metrics, step=i)
 
         # Evaluate agent.
-        if FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0:
+        if (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0
+                and not (FLAGS.task_mode == 'robomimic' and i == 0)):
             renders = []
             eval_metrics = {}
             overall_metrics = defaultdict(list)
-            task_infos = env.unwrapped.task_infos if hasattr(env.unwrapped, 'task_infos') else env.task_infos
-            num_tasks = len(task_infos)
-            eval_tasks = (
-                [(None, FLAGS.env_name)] if FLAGS.task_mode == 'single'
-                else [(task_id, task_infos[task_id - 1]['task_name'])
-                      for task_id in range(1, num_tasks + 1)]
-            )
+            if FLAGS.task_mode in ('single', 'robomimic'):
+                eval_tasks = [(None, FLAGS.env_name)]
+            else:
+                task_infos = env.unwrapped.task_infos if hasattr(env.unwrapped, 'task_infos') else env.task_infos
+                num_tasks = len(task_infos)
+                eval_tasks = [(task_id, task_infos[task_id - 1]['task_name'])
+                              for task_id in range(1, num_tasks + 1)]
             
             action_chunk_eval_sizes = list(map(int, FLAGS.action_chunk_eval_sizes.split(",")))
             
@@ -334,6 +377,7 @@ def main(_):
                     overall_metrics = defaultdict(list)
                     for task_id, task_name in tqdm.tqdm(eval_tasks):
 
+                        train_rng_state = np.random.get_state() if FLAGS.task_mode == 'robomimic' else None
                         eval_info, _, cur_renders = evaluate(
                             agent=agent,
                             agent_name=config['agent_name'],
@@ -347,12 +391,12 @@ def main(_):
                             action_chunk_eval_size=action_chunk_eval_size,
                             best_of_n_override=eval_bfn if eval_bfn != 0 else None,
                             report_wrong_buttons=FLAGS.task_mode == 'single',
+                            reset_seed_start=0 if FLAGS.task_mode == 'robomimic' else None,
                         )
+                        if train_rng_state is not None:
+                            np.random.set_state(train_rng_state)
                         renders.extend(cur_renders)
-                        metric_names = (
-                            ['success', 'episode.final_wrong_buttons']
-                            if FLAGS.task_mode == 'single' else ['success']
-                        )
+                        metric_names = ['success', 'episode.final_wrong_buttons'] if FLAGS.task_mode == 'single' else ['success']
 
                         if eval_bfn == 0:
                             eval_metrics.update(
@@ -394,6 +438,11 @@ def main(_):
 
     train_logger.close()
     eval_logger.close()
+
+    if FLAGS.task_mode == 'robomimic':
+        close = getattr(env, 'close', None)
+        if callable(close):
+            close()
 
     with open(os.path.join(FLAGS.save_dir, 'token.tk'), 'w') as f:
         # Offline W&B runs have no URL. Training artifacts are already saved;

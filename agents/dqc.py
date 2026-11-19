@@ -39,6 +39,11 @@ def _validate_agent_config(config):
                 "agent.graph_target_level='action' requires "
                 'backup_horizon=policy_chunk_size=5'
             )
+    bc_weight_mode = config.get('bc_weight_mode', 'none')
+    if bc_weight_mode not in ('none', 'graph_adv'):
+        raise ValueError("agent.bc_weight_mode must be 'none' or 'graph_adv'")
+    if bc_weight_mode == 'graph_adv' and config.get('critic_mode', 'td') != 'graph':
+        raise ValueError("agent.bc_weight_mode='graph_adv' requires --critic_mode=graph")
 
 class DQCAgent(flax.struct.PyTreeNode):
     """Decoupled Q-chunking"""
@@ -150,10 +155,11 @@ class DQCAgent(flax.struct.PyTreeNode):
         
         weight = jnp.where(target_v >= q, self.config['kappa_d'], (1 - self.config['kappa_d']))
 
+        policy_valid = batch['valids'][..., self.config['policy_chunk_size'] - 1]
         if self.config["distill_method"] == "expectile":
-            critic_loss = (weight * self.bce_loss(q_logit, target_v) * batch['valids'][..., self.config["ac_action_dim"] - 1]).mean()
+            critic_loss = (weight * self.bce_loss(q_logit, target_v) * policy_valid).mean()
         elif self.config["distill_method"] == "quantile":
-            critic_loss = (weight * jnp.abs(q_logit - target_v_logit) * batch['valids'][..., self.config["ac_action_dim"] - 1]).mean()
+            critic_loss = (weight * jnp.abs(q_logit - target_v_logit) * policy_valid).mean()
         else:
             raise NotImplementedError
 
@@ -182,11 +188,11 @@ class DQCAgent(flax.struct.PyTreeNode):
         
         if self.config["implicit_backup_type"] == "expectile":
             weight = jnp.where(ex_q >= v, self.config['kappa_b'], (1 - self.config['kappa_b']))
-            value_loss = (weight * self.bce_loss(v_logit, ex_q) * batch['valids'][..., self.config["ac_action_dim"] - 1]).mean()
+            value_loss = (weight * self.bce_loss(v_logit, ex_q) * policy_valid).mean()
 
         elif self.config["implicit_backup_type"] == "quantile":
             weight = jnp.where(ex_q >= v, self.config['kappa_b'], (1 - self.config['kappa_b']))
-            value_loss = (weight * jnp.abs(v_logit - ex_q_logit) * batch['valids'][..., self.config["ac_action_dim"] - 1]).mean()
+            value_loss = (weight * jnp.abs(v_logit - ex_q_logit) * policy_valid).mean()
             
         else:
             raise NotImplementedError
@@ -208,7 +214,16 @@ class DQCAgent(flax.struct.PyTreeNode):
         vel = x_1 - x_0
 
         pred = self.network.select('actor_bc')(batch['observations'], actions=x_t, times=t, params=grad_params)
-        bc_flow_loss = jnp.mean(jnp.mean(jnp.square(pred - vel), axis=-1) * batch["valids"][..., self.config["ac_action_dim"] - 1])
+        row_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
+        policy_valid = batch['valids'][..., self.config['policy_chunk_size'] - 1]
+        weight_mode = self.config.get('bc_weight_mode', 'none')
+        if weight_mode == 'graph_adv':
+            if 'bc_weight' not in batch:
+                raise ValueError("graph_adv BC mode requires row-aligned 'bc_weight'")
+            row_weight = jnp.asarray(batch['bc_weight'], dtype=jnp.float32)
+        else:
+            row_weight = jnp.ones_like(row_loss)
+        bc_flow_loss = jnp.mean(row_loss * row_weight * policy_valid)
         
         return bc_flow_loss, {"bc_flow_loss": bc_flow_loss}
 
@@ -445,6 +460,7 @@ def get_config():
             kappa_b=0.9,                        # Implicit value backup coefficient
 
             best_of_n=32,                       # Best-of-N policy extraction
+            bc_weight_mode='none',              # Optional unnormalized graph-advantage BC weights.
         )
     )
     return config

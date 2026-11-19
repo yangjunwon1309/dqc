@@ -295,14 +295,10 @@ class CSingleDataset:
             )):
                 raise ValueError('graph-mode single-task data is missing graph targets')
             transition_rows = np.asarray(self.dataset['valids']) > 0
-            graph_valid = (
-                np.asarray(self.dataset['graph_target_valid'], dtype=bool)
-                & np.asarray(self.dataset['graph_target_loss_mask'], dtype=bool)
-                & transition_rows
-            )
-            # The graph target convention allows a terminal on the last action
-            # of a full chunk. Compact data keeps that terminal next-state row,
-            # so the endpoint remains available without crossing episodes.
+            graph_valid = np.asarray(self.dataset['graph_target_valid'], dtype=bool) & transition_rows
+            # Sample every complete QC-valid action chunk. The graph loss mask
+            # is applied inside the critic loss; keeping held-out rows here
+            # lets the actor continue to use all demonstrations.
             self.dataset.valid_idxs = np.flatnonzero(graph_valid)
         else:
             self.dataset.valid_idxs = dqc_valid_idxs
@@ -326,29 +322,51 @@ class CSingleDataset:
         batch['high_value_action_chunks'] = self.dataset['actions'][action_idxs].reshape(
             len(idxs), -1
         )
-        batch['high_value_next_observations'] = self.get_observations(idxs + horizon)
+        end_action_idxs = idxs + horizon - 1
+        if 'next_observations' in self.dataset:
+            batch['high_value_next_observations'] = self.dataset['next_observations'][end_action_idxs]
+        else:
+            batch['high_value_next_observations'] = self.get_observations(idxs + horizon)
         batch['high_value_goals'] = None
         batch['high_value_offsets'] = np.full(len(idxs), horizon, dtype=np.int64)
         batch['valids'] = np.ones((len(idxs), horizon), dtype=np.float32)
 
-        # OGBench's relabeler marks whether each compact state already meets
-        # the fixed puzzle goal. Label first success at s[t+k] by gamma**k.
-        state_success = np.asarray(self.dataset['masks']) == 0
-        future = state_success[idxs[:, None] + np.arange(1, horizon + 1)[None, :]]
-        has_success = np.any(future, axis=1)
-        first_k = np.argmax(future, axis=1).astype(np.int32) + 1
-        starts_success = state_success[idxs]
-        success = has_success | starts_success
-        k = np.where(starts_success, 0, first_k)
-        batch['high_value_backup_horizon'] = np.where(success, k, horizon).astype(np.int32)
-        batch['high_value_masks'] = (~success).astype(np.float32)
-        batch['high_value_rewards'] = np.where(
-            success, np.power(float(self.config['discount']), k), 0.0
-        ).astype(np.float32)
+        # OGBench relabels success from state masks. Robomimic uses sparse
+        # transition rewards and terminal flags; both suppress bootstrap after
+        # success, while a terminal without reward has no fabricated reward.
+        if 'next_observations' in self.dataset:
+            offsets = np.arange(horizon, dtype=np.int64)
+            reward_window = np.asarray(self.dataset['rewards'])[idxs[:, None] + offsets[None, :]]
+            terminal_window = np.asarray(self.dataset['terminals'])[idxs[:, None] + offsets[None, :]] > 0
+            success_rows = reward_window > 0
+            has_success = np.any(success_rows, axis=1)
+            first_k = np.argmax(success_rows, axis=1).astype(np.int32) + 1
+            terminal_seen = np.any(terminal_window, axis=1)
+            k = np.where(has_success, first_k, horizon)
+            batch['high_value_backup_horizon'] = k.astype(np.int32)
+            batch['high_value_masks'] = (~(has_success | terminal_seen)).astype(np.float32)
+            batch['high_value_rewards'] = np.where(
+                has_success, np.power(float(self.config['discount']), k), 0.0
+            ).astype(np.float32)
+        else:
+            state_success = np.asarray(self.dataset['masks']) == 0
+            future = state_success[idxs[:, None] + np.arange(1, horizon + 1)[None, :]]
+            has_success = np.any(future, axis=1)
+            first_k = np.argmax(future, axis=1).astype(np.int32) + 1
+            starts_success = state_success[idxs]
+            success = has_success | starts_success
+            k = np.where(starts_success, 0, first_k)
+            batch['high_value_backup_horizon'] = np.where(success, k, horizon).astype(np.int32)
+            batch['high_value_masks'] = (~success).astype(np.float32)
+            batch['high_value_rewards'] = np.where(
+                success, np.power(float(self.config['discount']), k), 0.0
+            ).astype(np.float32)
 
         if 'graph_target' in self.dataset:
             for key in ('graph_target', 'graph_target_valid', 'graph_target_loss_mask'):
                 batch[key] = self.dataset[key][idxs]
+        if 'bc_weight' in self.dataset:
+            batch['bc_weight'] = self.dataset['bc_weight'][idxs]
         return batch
 
     def get_observations(self, idxs):
@@ -359,6 +377,6 @@ def make_task_dataset(task_mode, dataset, config, goal_dataset_class=CGCDataset)
     """Select DQC's original goal path or its fixed-task single path."""
     if task_mode == 'goal':
         return goal_dataset_class(dataset, config)
-    if task_mode == 'single':
+    if task_mode in ('single', 'robomimic'):
         return CSingleDataset(dataset, config)
-    raise ValueError("task_mode must be 'goal' or 'single'")
+    raise ValueError("task_mode must be 'goal', 'single', or 'robomimic'")

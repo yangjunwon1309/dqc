@@ -49,6 +49,7 @@ def evaluate(
     action_chunk_eval_size=None,
     best_of_n_override=None,
     report_wrong_buttons=False,
+    reset_seed_start=None,
     # max_episode_length=None,
 ):
     """Evaluate the agent in the environment.
@@ -83,6 +84,10 @@ def evaluate(
             observation, info = env.reset(options=dict(task_id=task_id, render_goal=should_render))
             goal = info.get('goal')
             goal_frame = info.get('goal_rendered')
+        elif reset_seed_start is not None:
+            observation, info = env.reset(options={'seed': int(reset_seed_start) + i})
+            goal = None
+            goal_frame = None
         else:
             observation, info = env.reset()
             goal = None
