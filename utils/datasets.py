@@ -275,6 +275,7 @@ class CSingleDataset:
 
     dataset: Dataset
     config: Any
+    robomimic_absorbing_goals: bool = False
 
     def __post_init__(self):
         self.size = self.dataset.size
@@ -289,11 +290,17 @@ class CSingleDataset:
             current = int(terminal) + 1
         valid = [part for part in valid if len(part)]
         dqc_valid_idxs = np.concatenate(valid) if valid else np.empty(0, dtype=np.int64)
-        if self.config.get('critic_mode', 'td') == 'graph':
-            if not all(key in self.dataset for key in (
-                'graph_target', 'graph_target_valid', 'graph_target_loss_mask'
-            )):
-                raise ValueError('graph-mode single-task data is missing graph targets')
+        graph_mode = self.config.get('critic_mode', 'td') == 'graph'
+        if graph_mode and not all(key in self.dataset for key in (
+            'graph_target', 'graph_target_valid', 'graph_target_loss_mask'
+        )):
+            raise ValueError('graph-mode single-task data is missing graph targets')
+        if self.robomimic_absorbing_goals:
+            # Actor rows follow the compact OGBench `valids` contract. Critic
+            # windows are independently masked below, so absorbing goal-tail
+            # rows remain available to the actor.
+            self.dataset.valid_idxs = np.flatnonzero(np.asarray(self.dataset['valids']) > 0)
+        elif graph_mode:
             transition_rows = np.asarray(self.dataset['valids']) > 0
             graph_valid = np.asarray(self.dataset['graph_target_valid'], dtype=bool) & transition_rows
             # Sample every complete QC-valid action chunk. The graph loss mask
@@ -318,13 +325,27 @@ class CSingleDataset:
         batch = self.dataset.sample(batch_size, idxs)
         horizon = int(self.config['backup_horizon'])
         offsets = np.arange(horizon, dtype=np.int64)
-        action_idxs = idxs[:, None] + offsets[None, :]
+        if self.robomimic_absorbing_goals:
+            end_rows = self.terminal_locs[np.searchsorted(self.terminal_locs, idxs)]
+            action_idxs = np.minimum(idxs[:, None] + offsets[None, :], end_rows[:, None])
+            # Compact rows use the base observation-shift convention, clipped
+            # to the current demonstration at its final valid transition.
+            batch['next_observations'] = self.get_observations(
+                np.minimum(idxs + 1, end_rows)
+            )
+        else:
+            end_rows = None
+            action_idxs = idxs[:, None] + offsets[None, :]
         batch['high_value_action_chunks'] = self.dataset['actions'][action_idxs].reshape(
             len(idxs), -1
         )
         end_action_idxs = idxs + horizon - 1
         if 'next_observations' in self.dataset:
             batch['high_value_next_observations'] = self.dataset['next_observations'][end_action_idxs]
+        elif self.robomimic_absorbing_goals:
+            batch['high_value_next_observations'] = self.get_observations(
+                np.minimum(idxs + horizon, end_rows)
+            )
         else:
             batch['high_value_next_observations'] = self.get_observations(idxs + horizon)
         batch['high_value_goals'] = None
@@ -350,7 +371,10 @@ class CSingleDataset:
             ).astype(np.float32)
         else:
             state_success = np.asarray(self.dataset['masks']) == 0
-            future = state_success[idxs[:, None] + np.arange(1, horizon + 1)[None, :]]
+            future_indices = idxs[:, None] + np.arange(1, horizon + 1)[None, :]
+            if self.robomimic_absorbing_goals:
+                future_indices = np.minimum(future_indices, end_rows[:, None])
+            future = state_success[future_indices]
             has_success = np.any(future, axis=1)
             first_k = np.argmax(future, axis=1).astype(np.int32) + 1
             starts_success = state_success[idxs]
@@ -361,6 +385,17 @@ class CSingleDataset:
             batch['high_value_rewards'] = np.where(
                 success, np.power(float(self.config['discount']), k), 0.0
             ).astype(np.float32)
+
+        if self.robomimic_absorbing_goals:
+            chunk_rows = np.minimum(idxs[:, None] + offsets[None, :], end_rows[:, None])
+            chunk_valids = (self.dataset['valids'][chunk_rows] > 0).astype(np.float32)
+            batch['valids'] = chunk_valids
+            complete_horizon = np.all(chunk_valids > 0, axis=1)
+            batch['high_value_critic_valids'] = np.asarray(
+                complete_horizon, dtype=np.float32
+            )
+        else:
+            batch['valids'] = np.ones((len(idxs), horizon), dtype=np.float32)
 
         if 'graph_target' in self.dataset:
             for key in ('graph_target', 'graph_target_valid', 'graph_target_loss_mask'):
@@ -373,10 +408,11 @@ class CSingleDataset:
         return jax.tree_util.tree_map(lambda arr: arr[idxs], self.dataset['observations'])
 
 
-def make_task_dataset(task_mode, dataset, config, goal_dataset_class=CGCDataset):
+def make_task_dataset(task_mode, dataset, config, goal_dataset_class=CGCDataset,
+                      robomimic_absorbing_goals=False):
     """Select DQC's original goal path or its fixed-task single path."""
     if task_mode == 'goal':
         return goal_dataset_class(dataset, config)
     if task_mode in ('single', 'robomimic'):
-        return CSingleDataset(dataset, config)
+        return CSingleDataset(dataset, config, robomimic_absorbing_goals)
     raise ValueError("task_mode must be 'goal', 'single', or 'robomimic'")

@@ -87,6 +87,12 @@ class DQCAgent(flax.struct.PyTreeNode):
         if self.config.get('critic_mode', 'td') == 'graph':
             mask = jnp.broadcast_to(mask, per_row_loss.shape)
             critic_loss = (per_row_loss * mask).sum() / jnp.maximum(mask.sum(), 1.0)
+        elif 'high_value_critic_valids' in batch:
+            mask = jnp.broadcast_to(
+                jnp.asarray(batch['high_value_critic_valids'], dtype=jnp.float32),
+                per_row_loss.shape,
+            )
+            critic_loss = (per_row_loss * mask).sum() / jnp.maximum(mask.sum(), 1.0)
         else:
             critic_loss = per_row_loss.mean()
 

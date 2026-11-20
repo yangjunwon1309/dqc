@@ -34,6 +34,11 @@ flags.DEFINE_string('graph_targets', None, 'GraphCritic targets.npz/JSON pair fo
 flags.DEFINE_string('graph_dataset_id', None, 'Expected dataset ID recorded in graph target metadata.')
 flags.DEFINE_string('robomimic_task', None, 'robomimic task name: can or square.')
 flags.DEFINE_string('robomimic_dataset_path', None, 'Optional MH low_dim HDF5 path.')
+flags.DEFINE_enum('robomimic_protocol', 'absorbing_goal',
+                  ['absorbing_goal', 'legacy_next_observations'],
+                  'Compact absorbing-goal protocol or the legacy transition-reward path.')
+flags.DEFINE_float('stop_chunk_q_mean_below', 0.0,
+                   'Optional one-time early stop threshold checked at 20k updates; 0 disables.')
 flags.DEFINE_string('bc_weights', None, 'Optional row-aligned graph-advantage actor weights (.npy/.json).')
 flags.DEFINE_integer('dataset_replace_interval', 1000, 'Dataset replace interval.')
 flags.DEFINE_integer('num_datasets', None, 'Number of datasets to use.')
@@ -194,7 +199,9 @@ def main(_):
             raise ValueError('--env_name must be can-mh-low_dim or square-mh-low_dim in robomimic mode')
         if FLAGS.dataset_size is not None:
             raise ValueError('--dataset_size is not supported for aligned robomimic graph/weight artifacts')
-        train_data, robomimic_data = load_robomimic_fields(task, FLAGS.robomimic_dataset_path)
+        train_data, robomimic_data = load_robomimic_fields(
+            task, FLAGS.robomimic_dataset_path, protocol=FLAGS.robomimic_protocol
+        )
         if FLAGS.critic_mode == 'graph':
             if FLAGS.graph_targets is None:
                 raise ValueError('--critic_mode=graph requires --graph_targets')
@@ -300,6 +307,9 @@ def main(_):
     train_dataset = make_task_dataset(
         FLAGS.task_mode, Dataset.create(**train_dataset), config,
         goal_dataset_class=dataset_class_dict[config['dataset_class']],
+        robomimic_absorbing_goals=(
+            FLAGS.task_mode == 'robomimic' and FLAGS.robomimic_protocol == 'absorbing_goal'
+        ),
     )
 
     example_batch = train_dataset.sample(1)
@@ -341,6 +351,20 @@ def main(_):
             last_time = time.time()
             wandb.log(train_metrics, step=i)
             train_logger.log(train_metrics, step=i)
+            if (FLAGS.stop_chunk_q_mean_below > 0.0 and i == 20000
+                    and 'chunk_critic/q_mean' in update_info
+                    and float(update_info['chunk_critic/q_mean']) < FLAGS.stop_chunk_q_mean_below):
+                stop_record = {
+                    'step': int(i),
+                    'chunk_critic_q_mean': float(update_info['chunk_critic/q_mean']),
+                    'threshold': float(FLAGS.stop_chunk_q_mean_below),
+                    'status': 'stopped_by_20k_q_gate',
+                }
+                with open(os.path.join(FLAGS.save_dir, 'early_stop.json'), 'w') as stop_file:
+                    json.dump(stop_record, stop_file, indent=2, sort_keys=True)
+                    stop_file.write('\n')
+                print(stop_record, flush=True)
+                break
 
         # Evaluate agent.
         if (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0

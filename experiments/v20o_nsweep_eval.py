@@ -93,7 +93,10 @@ def main() -> int:
     if flags['task_mode'] != 'robomimic' or flags['env_name'] != f'{args.task}-mh-low_dim':
         raise ValueError('run flags do not describe the requested robomimic task')
 
-    fields, data = load_robomimic_fields(args.task, flags.get('robomimic_dataset_path'))
+    protocol = flags.get('robomimic_protocol', 'legacy_next_observations')
+    fields, data = load_robomimic_fields(
+        args.task, flags.get('robomimic_dataset_path'), protocol=protocol
+    )
     if flags['critic_mode'] == 'graph':
         if args.graph_targets is None:
             raise ValueError('graph evaluation requires --graph-targets')
@@ -105,7 +108,9 @@ def main() -> int:
         attach_bc_weights(fields, args.bc_weights, data.dataset_id)
 
     dataset = Dataset.create(**fields)
-    training_view = CSingleDataset(dataset, config)
+    training_view = CSingleDataset(
+        dataset, config, robomimic_absorbing_goals=(protocol == 'absorbing_goal')
+    )
     sample = training_view.sample(1, idxs=np.asarray([int(training_view.dataset.valid_idxs[0])], dtype=np.int64))
     agent = agents[config['agent_name']].create(0, sample, config)
     agent = restore_agent(agent, str(run_dir), args.checkpoint_step)

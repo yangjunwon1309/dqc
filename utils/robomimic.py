@@ -22,21 +22,37 @@ def array_content_sha256(array) -> str:
     return digest.hexdigest()
 
 
-def load_robomimic_fields(task: str, dataset_path: str | None = None) -> tuple[dict, object]:
-    """Load transitions in QC's exact flattened demonstration order."""
+def load_robomimic_fields(task: str, dataset_path: str | None = None, *,
+                          protocol: str = 'absorbing_goal') -> tuple[dict, object]:
+    """Load QC-ordered transitions under the selected robomimic data protocol."""
     from graphcritic.envs.robomimic import load_robomimic_mh
 
     data = load_robomimic_mh(task, dataset_path)
     n = len(data.observations)
-    fields = {
+    base = {
         "observations": np.asarray(data.observations, dtype=np.float32),
-        "next_observations": np.asarray(data.next_observations, dtype=np.float32),
         "actions": np.asarray(data.actions, dtype=np.float32),
         "rewards": np.asarray(data.rewards, dtype=np.float32),
-        "terminals": np.asarray(data.terminals, dtype=np.float32),
-        "masks": (np.asarray(data.rewards) <= 0.0).astype(np.float32),
-        "valids": np.ones(n, dtype=np.float32),
     }
+    if protocol == 'absorbing_goal':
+        from graphcritic.envs.robomimic import make_dqc_absorbing_goal_arrays
+        converted = make_dqc_absorbing_goal_arrays(data.rewards, data.demo_offsets)
+        fields = {
+            **base,
+            'terminals': converted['terminals'],
+            'masks': converted['masks'],
+            'valids': converted['valids'],
+        }
+    elif protocol == 'legacy_next_observations':
+        fields = {
+            **base,
+            'next_observations': np.asarray(data.next_observations, dtype=np.float32),
+            'terminals': np.asarray(data.terminals, dtype=np.float32),
+            'masks': (np.asarray(data.rewards) <= 0.0).astype(np.float32),
+            'valids': np.ones(n, dtype=np.float32),
+        }
+    else:
+        raise ValueError("robomimic protocol must be 'absorbing_goal' or 'legacy_next_observations'")
     if any(len(value) != n for value in fields.values()):
         raise ValueError("robomimic fields are not row aligned")
     return fields, data
@@ -65,7 +81,10 @@ def attach_graph_targets(fields: dict, path: str | Path, dataset_id: str, *, hor
     if not selected.is_file() or not metadata_path.is_file():
         raise FileNotFoundError(f"DQC graph targets and sidecar are required: {selected}")
     metadata = json.loads(metadata_path.read_text())
-    if metadata.get("schema_version") != "robomimic_v20o_dqc_gamma_pow_v1":
+    if metadata.get("schema_version") not in {
+        "robomimic_v20o_dqc_gamma_pow_v1",
+        "robomimic_v20s_dqc_gamma_pow_v1",
+    }:
         raise ValueError("unsupported robomimic DQC target artifact")
     if metadata.get("dataset_id") != dataset_id:
         raise ValueError("DQC graph target dataset ID mismatch")
@@ -102,7 +121,11 @@ def attach_graph_targets(fields: dict, path: str | Path, dataset_id: str, *, hor
 
 def attach_bc_weights(fields: dict, path: str | Path, dataset_id: str) -> dict:
     weights, metadata = _load_sidecar(
-        path, ("robomimic_v20g_graph_adv_weights_v1", "robomimic_v20l_graph_adv_weights_v1")
+        path, (
+            "robomimic_v20g_graph_adv_weights_v1",
+            "robomimic_v20l_graph_adv_weights_v1",
+            "robomimic_v20s_graph_adv_weights_v1",
+        )
     )
     if metadata.get("dataset_id") != dataset_id:
         raise ValueError("DQC AWR weight dataset ID mismatch")
