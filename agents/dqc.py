@@ -40,8 +40,8 @@ def _validate_agent_config(config):
                 'backup_horizon=policy_chunk_size=5'
             )
     bc_weight_mode = config.get('bc_weight_mode', 'none')
-    if bc_weight_mode not in ('none', 'graph_adv'):
-        raise ValueError("agent.bc_weight_mode must be 'none' or 'graph_adv'")
+    if bc_weight_mode not in ('none', 'graph_adv', 'external'):
+        raise ValueError("agent.bc_weight_mode must be 'none', 'graph_adv', or 'external'")
     if bc_weight_mode == 'graph_adv' and config.get('critic_mode', 'td') != 'graph':
         raise ValueError("agent.bc_weight_mode='graph_adv' requires --critic_mode=graph")
 
@@ -223,7 +223,7 @@ class DQCAgent(flax.struct.PyTreeNode):
         row_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
         policy_valid = batch['valids'][..., self.config['policy_chunk_size'] - 1]
         weight_mode = self.config.get('bc_weight_mode', 'none')
-        if weight_mode == 'graph_adv':
+        if weight_mode in ('graph_adv', 'external'):
             if 'bc_weight' not in batch:
                 raise ValueError("graph_adv BC mode requires row-aligned 'bc_weight'")
             row_weight = jnp.asarray(batch['bc_weight'], dtype=jnp.float32)
@@ -240,6 +240,12 @@ class DQCAgent(flax.struct.PyTreeNode):
         rng = rng if rng is not None else self.rng
 
         rng, actor_rng, action_critic_rng, chunk_critic_rng = jax.random.split(rng, 4)
+
+        if self.config.get('critic_mode', 'td') == 'bc':
+            actor_loss, actor_info = self.actor_loss(batch, grad_params, actor_rng)
+            for k, v in actor_info.items():
+                info[f'actor/{k}'] = v
+            return actor_loss, info
 
         if self.config["use_chunk_critic"]:
             chunk_critic_loss, chunk_critic_info = self.chunk_critic_loss(batch, grad_params, chunk_critic_rng)
@@ -275,7 +281,7 @@ class DQCAgent(flax.struct.PyTreeNode):
             return self.total_loss(batch, grad_params, rng=rng)
 
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
-        if self.config.get('critic_mode', 'td') != 'graph':
+        if self.config.get('critic_mode', 'td') == 'td':
             self.target_update(new_network, 'action_critic')
 
         return self.replace(network=new_network, rng=new_rng), info
@@ -305,6 +311,12 @@ class DQCAgent(flax.struct.PyTreeNode):
             noises = jax.random.normal(key, (*observations.shape[: -len(self.config['ob_dims'])], self.config['ac_action_dim']))
             actions = self.compute_flow_actions(observations, noises)
             return actions
+
+        if self.config.get('critic_mode', 'td') == 'bc':
+            count = self.config["best_of_n"] if best_of_n_override is None else best_of_n_override
+            keys = jax.random.split(seed, count)
+            proposals = jax.vmap(sample_fn)(keys)
+            return proposals[0]
         
         def score_fn(actions):
             if self.config["q_agg"] == "mean":
@@ -396,13 +408,16 @@ class DQCAgent(flax.struct.PyTreeNode):
         )
 
         network_info = dict(
-            action_critic=(action_critic_def, (ex_observations, ex_goals, ex_action_low_chunks)),
-            target_action_critic=(target_action_critic_def, (ex_observations, ex_goals, ex_action_low_chunks)),
             actor_bc=(actor_bc_flow_def, (ex_observations, None, ex_action_low_chunks, ex_times)),  # unconditional BC
         )
-        if config["use_chunk_critic"]:
-            network_info.update(dict(chunk_critic=(chunk_critic_def, (ex_observations, ex_goals, ex_action_chunks))))
-        network_info.update(dict(value=(value_def, (ex_observations, ex_goals))))
+        if config.get('critic_mode', 'td') != 'bc':
+            network_info.update(dict(
+                action_critic=(action_critic_def, (ex_observations, ex_goals, ex_action_low_chunks)),
+                target_action_critic=(target_action_critic_def, (ex_observations, ex_goals, ex_action_low_chunks)),
+            ))
+            if config["use_chunk_critic"]:
+                network_info.update(dict(chunk_critic=(chunk_critic_def, (ex_observations, ex_goals, ex_action_chunks))))
+            network_info.update(dict(value=(value_def, (ex_observations, ex_goals))))
 
         networks = {k: v[0] for k, v in network_info.items()}
         network_args = {k: v[1] for k, v in network_info.items()}
@@ -414,7 +429,8 @@ class DQCAgent(flax.struct.PyTreeNode):
 
         params = network.params
 
-        params['modules_target_action_critic'] = params['modules_action_critic']
+        if 'modules_action_critic' in params:
+            params['modules_target_action_critic'] = params['modules_action_critic']
         
         config['ob_dims'] = ob_dims
         config["action_dim"] = action_dim

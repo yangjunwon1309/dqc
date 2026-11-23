@@ -23,11 +23,17 @@ def array_content_sha256(array) -> str:
 
 
 def load_robomimic_fields(task: str, dataset_path: str | None = None, *,
-                          protocol: str = 'absorbing_goal') -> tuple[dict, object]:
+                          protocol: str = 'absorbing_goal', dataset_type: str = 'mh',
+                          cache_dir: str | None = None) -> tuple[dict, object]:
     """Load QC-ordered transitions under the selected robomimic data protocol."""
-    from graphcritic.envs.robomimic import load_robomimic_mh
-
-    data = load_robomimic_mh(task, dataset_path)
+    if dataset_type == 'mg':
+        from graphcritic.envs.robomimic import load_robomimic_mg
+        data = load_robomimic_mg(task, dataset_path, cache_dir=cache_dir)
+    elif dataset_type == 'mh':
+        from graphcritic.envs.robomimic import load_robomimic_mh
+        data = load_robomimic_mh(task, dataset_path)
+    else:
+        raise ValueError("robomimic dataset_type must be 'mh' or 'mg'")
     n = len(data.observations)
     base = {
         "observations": np.asarray(data.observations, dtype=np.float32),
@@ -36,7 +42,25 @@ def load_robomimic_fields(task: str, dataset_path: str | None = None, *,
     }
     if protocol == 'absorbing_goal':
         from graphcritic.envs.robomimic import make_dqc_absorbing_goal_arrays
-        converted = make_dqc_absorbing_goal_arrays(data.rewards, data.demo_offsets)
+        if dataset_type == 'mg':
+            success_by_demo = np.asarray([
+                np.any(np.asarray(data.rewards[int(lo):int(hi)]) > 0)
+                for lo, hi in zip(data.demo_offsets[:-1], data.demo_offsets[1:])
+            ], dtype=np.bool_)
+            cached = {}
+            if cache_dir is not None and all(
+                (Path(cache_dir) / f"{key}.npy").is_file()
+                for key in ("masks", "terminals", "valids")
+            ):
+                cached = {
+                    key: np.load(Path(cache_dir) / f"{key}.npy", mmap_mode="r", allow_pickle=False)
+                    for key in ("masks", "terminals", "valids")
+                }
+            converted = cached or make_dqc_absorbing_goal_arrays(
+                data.rewards, data.demo_offsets, success_by_demo=success_by_demo
+            )
+        else:
+            converted = make_dqc_absorbing_goal_arrays(data.rewards, data.demo_offsets)
         fields = {
             **base,
             'terminals': converted['terminals'],
@@ -84,6 +108,7 @@ def attach_graph_targets(fields: dict, path: str | Path, dataset_id: str, *, hor
     if metadata.get("schema_version") not in {
         "robomimic_v20o_dqc_gamma_pow_v1",
         "robomimic_v20s_dqc_gamma_pow_v1",
+        "robomimic_v20w_can_mg_graph_targets_v1",
     }:
         raise ValueError("unsupported robomimic DQC target artifact")
     if metadata.get("dataset_id") != dataset_id:
@@ -125,6 +150,8 @@ def attach_bc_weights(fields: dict, path: str | Path, dataset_id: str) -> dict:
             "robomimic_v20g_graph_adv_weights_v1",
             "robomimic_v20l_graph_adv_weights_v1",
             "robomimic_v20s_graph_adv_weights_v1",
+            "robomimic_v20w_can_mg_graph_adv_weights_v1",
+            "robomimic_v20w_can_mg_filtered_bc_weights_v1",
         )
     )
     if metadata.get("dataset_id") != dataset_id:
@@ -142,7 +169,8 @@ def attach_bc_weights(fields: dict, path: str | Path, dataset_id: str) -> dict:
     return metadata
 
 
-def make_robomimic_env(task: str, seed: int = 0):
+def make_robomimic_env(task: str, seed: int = 0, *, dataset_type: str = 'mh',
+                       dataset_path: str | None = None):
     """Create the same low-dimensional delta OSC environment used by QC."""
     path = ROOT / "third_party/qc/envs/robomimic_utils.py"
     spec = importlib.util.spec_from_file_location("_dqc_qc_robomimic_env", path)
@@ -150,6 +178,19 @@ def make_robomimic_env(task: str, seed: int = 0):
         raise RuntimeError(f"cannot load QC robomimic environment adapter: {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    env = module.make_env(f"{task}-mh-low_dim", seed=seed)
+    if dataset_type == 'mg':
+        from robomimic.utils import env_utils as EnvUtils
+        from robomimic.utils import file_utils as FileUtils
+        selected = Path(dataset_path or Path.home() / '.robomimic' / task / 'mg' / 'low_dim_sparse_v15.hdf5')
+        env_meta = FileUtils.get_env_metadata_from_dataset(str(selected))
+        base = EnvUtils.create_env_from_metadata(
+            env_meta=env_meta, render=False, render_offscreen=False
+        )
+        env = module.RobomimicLowdimWrapper(
+            base, low_dim_keys=module.low_dim_keys['low_dim'], max_episode_length=400
+        )
+        env.seed(seed)
+    else:
+        env = module.make_env(f"{task}-mh-low_dim", seed=seed)
     return env
 

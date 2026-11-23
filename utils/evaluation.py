@@ -50,6 +50,7 @@ def evaluate(
     best_of_n_override=None,
     report_wrong_buttons=False,
     reset_seed_start=None,
+    report_success_episode_length_p50=False,
     # max_episode_length=None,
 ):
     """Evaluate the agent in the environment.
@@ -73,6 +74,7 @@ def evaluate(
         actor_fn = supply_rng(partial(agent.sample_actions, best_of_n_override=best_of_n_override), rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
     trajs = []
     stats = defaultdict(list)
+    successful_episode_lengths = []
 
 
     renders = []
@@ -144,6 +146,8 @@ def evaluate(
         # print(step)
         if i < num_eval_episodes:
             episode_info = flatten(info)
+            if report_success_episode_length_p50 and float(episode_info.get('success', 0.0)) > 0.0:
+                successful_episode_lengths.append(step)
             if report_wrong_buttons:
                 unwrapped = getattr(env, 'unwrapped', env)
                 current = getattr(unwrapped, '_cur_button_states', None)
@@ -159,5 +163,8 @@ def evaluate(
 
     for k, v in stats.items():
         stats[k] = np.mean(v)
+
+    if report_success_episode_length_p50 and successful_episode_lengths:
+        stats['success_episode_length_p50'] = float(np.median(successful_episode_lengths))
 
     return stats, trajs, renders

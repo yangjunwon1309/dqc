@@ -29,11 +29,13 @@ flags.DEFINE_string('env_name', 'humanoidmaze-giant-navigate-v0', 'Environment (
 flags.DEFINE_string('dataset_dir', None, 'Dataset directory.')
 flags.DEFINE_string('ogbench_dataset_path', None, 'Fixed OGBench training NPZ (optional).')
 flags.DEFINE_enum('task_mode', 'goal', ['goal', 'single', 'robomimic'], 'Goal-conditioned, fixed-task, or robomimic training.')
-flags.DEFINE_enum('critic_mode', 'td', ['td', 'graph'], 'TD bootstrap or fixed graph targets.')
+flags.DEFINE_enum('critic_mode', 'td', ['td', 'graph', 'bc'], 'TD bootstrap, fixed graph targets, or actor-only BC.')
 flags.DEFINE_string('graph_targets', None, 'GraphCritic targets.npz/JSON pair for graph critic training.')
 flags.DEFINE_string('graph_dataset_id', None, 'Expected dataset ID recorded in graph target metadata.')
 flags.DEFINE_string('robomimic_task', None, 'robomimic task name: can or square.')
-flags.DEFINE_string('robomimic_dataset_path', None, 'Optional MH low_dim HDF5 path.')
+flags.DEFINE_string('robomimic_dataset_path', None, 'Optional robomimic low_dim HDF5 path.')
+flags.DEFINE_enum('robomimic_dataset_type', 'mh', ['mh', 'mg'], 'robomimic dataset family.')
+flags.DEFINE_string('robomimic_cache_dir', None, 'Optional flattened NPY memmap cache for robomimic data.')
 flags.DEFINE_enum('robomimic_protocol', 'absorbing_goal',
                   ['absorbing_goal', 'legacy_next_observations'],
                   'Compact absorbing-goal protocol or the legacy transition-reward path.')
@@ -55,6 +57,8 @@ flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
 flags.DEFINE_integer('eval_episodes', 50, 'Number of episodes for each task.')
 flags.DEFINE_integer('video_episodes', 1, 'Number of video episodes for each task.')
 flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
+flags.DEFINE_bool('report_success_episode_length_p50', False,
+                  'Log median successful episode length in each evaluation.')
 
 config_flags.DEFINE_config_file('agent', 'agents/dqc.py', lock_config=False)
 
@@ -195,12 +199,14 @@ def main(_):
             make_robomimic_env,
         )
         task = FLAGS.robomimic_task or FLAGS.env_name.split('-')[0]
-        if task not in ('can', 'square') or FLAGS.env_name != f'{task}-mh-low_dim':
-            raise ValueError('--env_name must be can-mh-low_dim or square-mh-low_dim in robomimic mode')
+        dataset_type = FLAGS.robomimic_dataset_type
+        if task not in ('can', 'square') or FLAGS.env_name != f'{task}-{dataset_type}-low_dim':
+            raise ValueError('--env_name must match --robomimic_task, --robomimic_dataset_type, and low_dim')
         if FLAGS.dataset_size is not None:
             raise ValueError('--dataset_size is not supported for aligned robomimic graph/weight artifacts')
         train_data, robomimic_data = load_robomimic_fields(
-            task, FLAGS.robomimic_dataset_path, protocol=FLAGS.robomimic_protocol
+            task, FLAGS.robomimic_dataset_path, protocol=FLAGS.robomimic_protocol,
+            dataset_type=dataset_type, cache_dir=FLAGS.robomimic_cache_dir,
         )
         if FLAGS.critic_mode == 'graph':
             if FLAGS.graph_targets is None:
@@ -220,7 +226,8 @@ def main(_):
             raise ValueError("--agent.bc_weight_mode=graph_adv requires --bc_weights")
         if config.get('bc_weight_mode', 'none') == 'none' and FLAGS.bc_weights is not None:
             raise ValueError('--bc_weights requires --agent.bc_weight_mode=graph_adv')
-        env = make_robomimic_env(task, seed=FLAGS.seed)
+        env = make_robomimic_env(task, seed=FLAGS.seed, dataset_type=dataset_type,
+                                 dataset_path=FLAGS.robomimic_dataset_path)
         train_dataset = train_data
         val_dataset = None
         datasets = [None]
@@ -416,11 +423,16 @@ def main(_):
                             best_of_n_override=eval_bfn if eval_bfn != 0 else None,
                             report_wrong_buttons=FLAGS.task_mode == 'single',
                             reset_seed_start=0 if FLAGS.task_mode == 'robomimic' else None,
+                            report_success_episode_length_p50=(
+                                FLAGS.task_mode == 'robomimic' and FLAGS.report_success_episode_length_p50
+                            ),
                         )
                         if train_rng_state is not None:
                             np.random.set_state(train_rng_state)
                         renders.extend(cur_renders)
                         metric_names = ['success', 'episode.final_wrong_buttons'] if FLAGS.task_mode == 'single' else ['success']
+                        if FLAGS.task_mode == 'robomimic' and FLAGS.report_success_episode_length_p50:
+                            metric_names.append('success_episode_length_p50')
 
                         if eval_bfn == 0:
                             eval_metrics.update(
