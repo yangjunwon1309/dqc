@@ -433,6 +433,7 @@ def main(_):
                         metric_names = ['success', 'episode.final_wrong_buttons'] if FLAGS.task_mode == 'single' else ['success']
                         if FLAGS.task_mode == 'robomimic' and FLAGS.report_success_episode_length_p50:
                             metric_names.append('success_episode_length_p50')
+                            metric_names.append('success_episode_length_mean')
 
                         if eval_bfn == 0:
                             eval_metrics.update(

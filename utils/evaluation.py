@@ -166,5 +166,6 @@ def evaluate(
 
     if report_success_episode_length_p50 and successful_episode_lengths:
         stats['success_episode_length_p50'] = float(np.median(successful_episode_lengths))
+        stats['success_episode_length_mean'] = float(np.mean(successful_episode_lengths))
 
     return stats, trajs, renders

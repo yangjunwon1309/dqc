@@ -109,6 +109,7 @@ def attach_graph_targets(fields: dict, path: str | Path, dataset_id: str, *, hor
         "robomimic_v20o_dqc_gamma_pow_v1",
         "robomimic_v20s_dqc_gamma_pow_v1",
         "robomimic_v20w_can_mg_graph_targets_v1",
+        "robomimic_v21_gsr_graph_targets_v1",
     }:
         raise ValueError("unsupported robomimic DQC target artifact")
     if metadata.get("dataset_id") != dataset_id:
@@ -152,6 +153,8 @@ def attach_bc_weights(fields: dict, path: str | Path, dataset_id: str) -> dict:
             "robomimic_v20s_graph_adv_weights_v1",
             "robomimic_v20w_can_mg_graph_adv_weights_v1",
             "robomimic_v20w_can_mg_filtered_bc_weights_v1",
+            "robomimic_v21_gsr_graph_adv_weights_v1",
+            "robomimic_v21_gsr_retrieval_weights_v1",
         )
     )
     if metadata.get("dataset_id") != dataset_id:
