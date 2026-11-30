@@ -11,6 +11,52 @@ from functools import partial
 from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
 from utils.networks import GCValue, MLP, ActorVectorField, ActorAdaLNZeroVectorField
 
+
+def actor_warmup_cosine_lr(step, peak_lr=3e-4, warmup_steps=500,
+                           total_steps=300_000):
+    """Actor-only linear warmup followed by cosine decay to zero."""
+    step = jnp.minimum(jnp.asarray(step, dtype=jnp.float32), float(total_steps))
+    warmup = float(warmup_steps)
+    total = float(total_steps)
+    peak = float(peak_lr)
+    return jnp.where(
+        step < warmup,
+        peak * step / warmup,
+        peak * 0.5 * (1.0 + jnp.cos(jnp.pi * (step - warmup) / (total - warmup))),
+    )
+
+
+def _make_actor_critic_optimizer(params, config):
+    """Build the ordinary DQC optimizer, optionally with an actor-only LR schedule."""
+    schedule = config.get('actor_lr_schedule', 'constant')
+    if schedule == 'constant':
+        return optax.adam(learning_rate=config['lr'])
+    if schedule != 'warmup_cosine_500_300000':
+        raise ValueError(
+            "agent.actor_lr_schedule must be 'constant' or 'warmup_cosine_500_300000'"
+        )
+    if 'modules_actor_bc' not in params:
+        raise ValueError('actor learning-rate schedule requires modules_actor_bc parameters')
+    labels = jax.tree_util.tree_map(lambda _: 'critic', params)
+    frozen_labels = isinstance(labels, flax.core.FrozenDict)
+    if frozen_labels:
+        labels = flax.core.unfreeze(labels)
+    labels['modules_actor_bc'] = jax.tree_util.tree_map(
+        lambda _: 'actor', params['modules_actor_bc']
+    )
+    if frozen_labels:
+        labels = flax.core.freeze(labels)
+    actor_schedule = lambda count: actor_warmup_cosine_lr(
+        count, peak_lr=float(config['lr']), warmup_steps=500, total_steps=300_000
+    )
+    return optax.multi_transform(
+        {
+            'actor': optax.adam(learning_rate=actor_schedule),
+            'critic': optax.adam(learning_rate=config['lr']),
+        },
+        labels,
+    )
+
 def apply_bfn(sample_fn, score_fn, n):
     def fn(rng):
         y = jax.vmap(sample_fn)(jax.random.split(rng, n))
@@ -506,7 +552,7 @@ class DQCAgent(flax.struct.PyTreeNode):
         network_args = {k: v[1] for k, v in network_info.items()}
 
         network_def = ModuleDict(networks)
-        network_tx = optax.adam(learning_rate=config['lr'])
+        network_tx = _make_actor_critic_optimizer(network_params, config)
         network_params = network_def.init(init_rng, **network_args)['params']
         network = TrainState.create(network_def, network_params, tx=network_tx)
 
@@ -577,6 +623,7 @@ def get_config():
             bc_weight_mode='gsr',               # Default robomimic graph actor weights; AWR is explicit graph_adv.
             actor_type='flow',                  # Flow actor or AdaLN-Zero residual flow actor.
             actor_pred_horizon=0,               # 0 uses policy_chunk_size; AdaLN-Zero can predict longer chunks.
+            actor_lr_schedule='constant',       # Optional actor-only schedule; critics retain lr.
         )
     )
     return config
