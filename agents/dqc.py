@@ -552,8 +552,8 @@ class DQCAgent(flax.struct.PyTreeNode):
         network_args = {k: v[1] for k, v in network_info.items()}
 
         network_def = ModuleDict(networks)
-        network_tx = _make_actor_critic_optimizer(network_params, config)
         network_params = network_def.init(init_rng, **network_args)['params']
+        network_tx = _make_actor_critic_optimizer(network_params, config)
         network = TrainState.create(network_def, network_params, tx=network_tx)
 
         params = network.params
