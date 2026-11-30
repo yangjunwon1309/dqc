@@ -13,6 +13,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def default_graph_bc_weights_path(task: str) -> Path:
+    """Return the v2.1b GSR weights used by robomimic graph mode by default."""
+    if task not in ('can', 'square'):
+        raise ValueError("default GSR actor weights are defined for 'can' and 'square'")
+    return ROOT / 'outputs' / 'robomimic' / f'{task}_mh' / 'v21b' / 'graph' / 'gsr_retrieval_weights.npy'
+
+
 def array_content_sha256(array) -> str:
     value = np.asarray(array)
     digest = hashlib.sha256()

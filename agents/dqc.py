@@ -9,7 +9,7 @@ import optax
 from functools import partial
 
 from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
-from utils.networks import GCValue, MLP, ActorVectorField
+from utils.networks import GCValue, MLP, ActorVectorField, ActorAdaLNZeroVectorField
 
 def apply_bfn(sample_fn, score_fn, n):
     def fn(rng):
@@ -40,10 +40,12 @@ def _validate_agent_config(config):
                 'backup_horizon=policy_chunk_size=5'
             )
     bc_weight_mode = config.get('bc_weight_mode', 'none')
-    if bc_weight_mode not in ('none', 'graph_adv', 'external'):
-        raise ValueError("agent.bc_weight_mode must be 'none', 'graph_adv', or 'external'")
+    if bc_weight_mode not in ('none', 'graph_adv', 'external', 'gsr'):
+        raise ValueError("agent.bc_weight_mode must be 'none', 'graph_adv', 'external', or 'gsr'")
     if bc_weight_mode == 'graph_adv' and config.get('critic_mode', 'td') != 'graph':
         raise ValueError("agent.bc_weight_mode='graph_adv' requires --critic_mode=graph")
+    if bc_weight_mode == 'gsr' and config.get('critic_mode', 'td') != 'graph':
+        raise ValueError("agent.bc_weight_mode='gsr' requires --critic_mode=graph")
 
 class DQCAgent(flax.struct.PyTreeNode):
     """Decoupled Q-chunking"""
@@ -51,6 +53,25 @@ class DQCAgent(flax.struct.PyTreeNode):
     rng: Any
     network: Any
     config: Any = nonpytree_field()
+    ema_actor_params: Any = None
+    ema_updates: Any = 0
+
+    @staticmethod
+    def ema_decay(n, update_after_step=0, inv_gamma=1.0, power=0.75,
+                  min_value=0.0, max_value=0.9999):
+        """Diffusion Policy's EMA warmup schedule, indexed from zero."""
+        step = jnp.maximum(0, jnp.asarray(n) - update_after_step - 1)
+        value = 1.0 - jnp.power(1.0 + step / inv_gamma, -power)
+        return jnp.where(
+            step <= 0,
+            0.0,
+            jnp.clip(value, min_value, max_value),
+        )
+
+    @staticmethod
+    def sample_adaln_flow_times(rng, batch_size):
+        u = jax.random.beta(rng, 1.5, 1.0, (batch_size, 1))
+        return 0.999 * (1.0 - u)
 
     @staticmethod
     def bce_loss(pred_logit, target):
@@ -213,17 +234,30 @@ class DQCAgent(flax.struct.PyTreeNode):
         rng, x_rng, t_rng, _ = jax.random.split(rng, 4)
         
         # BC flow loss.
-        x_0 = jax.random.normal(x_rng, (batch_size, self.config["ac_action_dim"]))
-        x_1 = batch['high_value_action_chunks'][..., :self.config["ac_action_dim"]]  
-        t = jax.random.uniform(t_rng, (batch_size, 1))
+        actor_action_dim = int(self.config.get('actor_action_dim', self.config['ac_action_dim']))
+        x_0 = jax.random.normal(x_rng, (batch_size, actor_action_dim))
+        x_1 = batch['high_value_action_chunks'][..., :actor_action_dim]
+        if self.config.get('actor_type', 'flow') == 'adaln_zero':
+            t = self.sample_adaln_flow_times(t_rng, batch_size)
+        else:
+            t = jax.random.uniform(t_rng, (batch_size, 1))
         x_t = (1 - t) * x_0 + t * x_1
         vel = x_1 - x_0
 
         pred = self.network.select('actor_bc')(batch['observations'], actions=x_t, times=t, params=grad_params)
-        row_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
+        if self.config.get('actor_type', 'flow') == 'adaln_zero':
+            pred = pred.reshape((batch_size, int(self.config['actor_pred_horizon']), action_dim))
+            vel = vel.reshape((batch_size, int(self.config['actor_pred_horizon']), action_dim))
+            step_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
+            step_valid = jnp.asarray(
+                batch.get('actor_action_valids', jnp.ones_like(step_loss)), dtype=jnp.float32
+            )
+            row_loss = jnp.mean(step_loss * step_valid, axis=-1)
+        else:
+            row_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
         policy_valid = batch['valids'][..., self.config['policy_chunk_size'] - 1]
         weight_mode = self.config.get('bc_weight_mode', 'none')
-        if weight_mode in ('graph_adv', 'external'):
+        if weight_mode in ('graph_adv', 'external', 'gsr'):
             if 'bc_weight' not in batch:
                 raise ValueError("graph_adv BC mode requires row-aligned 'bc_weight'")
             row_weight = jnp.asarray(batch['bc_weight'], dtype=jnp.float32)
@@ -283,8 +317,28 @@ class DQCAgent(flax.struct.PyTreeNode):
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
         if self.config.get('critic_mode', 'td') == 'td':
             self.target_update(new_network, 'action_critic')
+        ema_actor_params = self.ema_actor_params
+        ema_updates = self.ema_updates
+        if self.config.get('actor_type', 'flow') == 'adaln_zero':
+            decay = self.ema_decay(ema_updates)
+            current_actor_params = new_network.params['modules_actor_bc']
+            if ema_actor_params is None:
+                ema_actor_params = current_actor_params
+            else:
+                ema_actor_params = jax.tree_util.tree_map(
+                    lambda ema, current: decay * ema + (1.0 - decay) * current,
+                    ema_actor_params,
+                    current_actor_params,
+                )
+            ema_updates = ema_updates + 1
+            info['actor/ema_decay'] = decay
 
-        return self.replace(network=new_network, rng=new_rng), info
+        return self.replace(
+            network=new_network,
+            rng=new_rng,
+            ema_actor_params=ema_actor_params,
+            ema_updates=ema_updates,
+        ), info
     
     @jax.jit
     def update(self, batch):
@@ -307,18 +361,27 @@ class DQCAgent(flax.struct.PyTreeNode):
     ):
 
         """Sample actions from the actor."""
+        actor_params = self.network.params
+        if self.config.get('actor_type', 'flow') == 'adaln_zero':
+            actor_params = {**self.network.params, 'modules_actor_bc': self.ema_actor_params}
+
         def sample_fn(key):
-            noises = jax.random.normal(key, (*observations.shape[: -len(self.config['ob_dims'])], self.config['ac_action_dim']))
-            actions = self.compute_flow_actions(observations, noises)
+            noises = jax.random.normal(
+                key,
+                (*observations.shape[: -len(self.config['ob_dims'])],
+                 int(self.config.get('actor_action_dim', self.config['ac_action_dim']))),
+            )
+            actions = self.compute_flow_actions(observations, noises, actor_params=actor_params)
             return actions
 
         if self.config.get('critic_mode', 'td') == 'bc':
             count = self.config["best_of_n"] if best_of_n_override is None else best_of_n_override
             keys = jax.random.split(seed, count)
             proposals = jax.vmap(sample_fn)(keys)
-            return proposals[0]
+            return proposals[0][..., :self.config['ac_action_dim']]
         
         def score_fn(actions):
+            actions = actions[..., :self.config['ac_action_dim']]
             if self.config["q_agg"] == "mean":
                 q = self.network.select("action_critic")(observations, goals=goals, actions=actions).mean(axis=0)
             elif self.config["q_agg"] == "min":
@@ -326,7 +389,7 @@ class DQCAgent(flax.struct.PyTreeNode):
             return q
 
         bfn_sample_fn = apply_bfn(sample_fn, score_fn, self.config["best_of_n"] if best_of_n_override is None else best_of_n_override)
-        return bfn_sample_fn(seed)
+        return bfn_sample_fn(seed)[..., :self.config['ac_action_dim']]
 
     @jax.jit
     def compute_flow_actions(
@@ -334,12 +397,16 @@ class DQCAgent(flax.struct.PyTreeNode):
         observations,
         noises,
         goals=None,
+        actor_params=None,
     ):
         # assert goals is not None
         actions = noises
         for i in range(self.config['flow_steps']):
             t = jnp.full((*observations.shape[:-1], 1), i / self.config['flow_steps'])
-            vels = self.network.select("actor_bc")(observations, actions=actions, goals=goals, times=t, is_encoded=True)
+            vels = self.network.select("actor_bc")(
+                observations, actions=actions, goals=goals, times=t,
+                is_encoded=True, params=actor_params,
+            )
             actions = actions + vels / self.config['flow_steps']
         actions = jnp.clip(actions, -1, 1)
         return actions
@@ -372,6 +439,9 @@ class DQCAgent(flax.struct.PyTreeNode):
 
         ac_action_dim = config["policy_chunk_size"] * action_dim
         ex_action_low_chunks = example_batch['high_value_action_chunks'][..., :ac_action_dim]
+        actor_pred_horizon = int(config.get('actor_pred_horizon', config['policy_chunk_size']))
+        actor_action_dim = actor_pred_horizon * action_dim
+        ex_actor_action_chunks = example_batch['high_value_action_chunks'][..., :actor_action_dim]
 
         # Define critic and actor networks.
         chunk_critic_def = GCValue(
@@ -401,14 +471,27 @@ class DQCAgent(flax.struct.PyTreeNode):
             num_ensembles=config['num_qs'],
         )
 
-        actor_bc_flow_def = ActorVectorField(
-            hidden_dims=config['actor_hidden_dims'],
-            action_dim=ac_action_dim,
-            layer_norm=config['actor_layer_norm'],
-        )
+        if config.get('actor_type', 'flow') == 'adaln_zero':
+            if actor_pred_horizon < int(config['policy_chunk_size']):
+                raise ValueError('actor_pred_horizon must be >= policy_chunk_size')
+            actor_bc_flow_def = ActorAdaLNZeroVectorField(
+                hidden_dim=int(config['actor_hidden_dims'][-1]),
+                action_dim=actor_action_dim,
+            )
+        elif config.get('actor_type', 'flow') == 'flow':
+            actor_bc_flow_def = ActorVectorField(
+                hidden_dims=config['actor_hidden_dims'],
+                action_dim=ac_action_dim,
+                layer_norm=config['actor_layer_norm'],
+            )
+            actor_pred_horizon = int(config['policy_chunk_size'])
+            actor_action_dim = ac_action_dim
+        else:
+            raise ValueError("agent.actor_type must be 'flow' or 'adaln_zero'")
+        ex_actor_action_chunks = example_batch['high_value_action_chunks'][..., :actor_action_dim]
 
         network_info = dict(
-            actor_bc=(actor_bc_flow_def, (ex_observations, None, ex_action_low_chunks, ex_times)),  # unconditional BC
+            actor_bc=(actor_bc_flow_def, (ex_observations, None, ex_actor_action_chunks, ex_times)),  # unconditional BC
         )
         if config.get('critic_mode', 'td') != 'bc':
             network_info.update(dict(
@@ -435,8 +518,17 @@ class DQCAgent(flax.struct.PyTreeNode):
         config['ob_dims'] = ob_dims
         config["action_dim"] = action_dim
         config["ac_action_dim"] = ac_action_dim
+        config["actor_pred_horizon"] = actor_pred_horizon
+        config["actor_action_dim"] = actor_action_dim
 
-        return cls(rng, network=network, config=flax.core.FrozenDict(**config))
+        ema_actor_params = params['modules_actor_bc'] if config.get('actor_type', 'flow') == 'adaln_zero' else None
+        return cls(
+            rng,
+            network=network,
+            config=flax.core.FrozenDict(**config),
+            ema_actor_params=ema_actor_params,
+            ema_updates=0,
+        )
 
 
 def get_config():
@@ -482,7 +574,9 @@ def get_config():
             kappa_b=0.9,                        # Implicit value backup coefficient
 
             best_of_n=32,                       # Best-of-N policy extraction
-            bc_weight_mode='none',              # Optional unnormalized graph-advantage BC weights.
+            bc_weight_mode='gsr',               # Default robomimic graph actor weights; AWR is explicit graph_adv.
+            actor_type='flow',                  # Flow actor or AdaLN-Zero residual flow actor.
+            actor_pred_horizon=0,               # 0 uses policy_chunk_size; AdaLN-Zero can predict longer chunks.
         )
     )
     return config

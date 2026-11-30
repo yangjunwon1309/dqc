@@ -324,7 +324,9 @@ class CSingleDataset:
         idxs = np.asarray(idxs, dtype=np.int64)
         batch = self.dataset.sample(batch_size, idxs)
         horizon = int(self.config['backup_horizon'])
-        offsets = np.arange(horizon, dtype=np.int64)
+        actor_horizon = int(self.config.get('actor_pred_horizon', horizon))
+        chunk_horizon = max(horizon, actor_horizon) if self.config.get('actor_type', 'flow') == 'adaln_zero' else horizon
+        offsets = np.arange(chunk_horizon, dtype=np.int64)
         if self.robomimic_absorbing_goals:
             end_rows = self.terminal_locs[np.searchsorted(self.terminal_locs, idxs)]
             action_idxs = np.minimum(idxs[:, None] + offsets[None, :], end_rows[:, None])
@@ -350,7 +352,14 @@ class CSingleDataset:
             batch['high_value_next_observations'] = self.get_observations(idxs + horizon)
         batch['high_value_goals'] = None
         batch['high_value_offsets'] = np.full(len(idxs), horizon, dtype=np.int64)
-        batch['valids'] = np.ones((len(idxs), horizon), dtype=np.float32)
+        if self.robomimic_absorbing_goals and self.config.get('actor_type', 'flow') == 'adaln_zero':
+            # Long actor targets repeat the last stored action after the final
+            # valid transition, but those padded positions carry zero loss.
+            actor_offsets = np.arange(chunk_horizon, dtype=np.int64)
+            batch['valids'] = (idxs[:, None] + actor_offsets[None, :] < end_rows[:, None]).astype(np.float32)
+            batch['actor_action_valids'] = batch['valids']
+        else:
+            batch['valids'] = np.ones((len(idxs), chunk_horizon), dtype=np.float32)
 
         # OGBench relabels success from state masks. Robomimic uses sparse
         # transition rewards and terminal flags; both suppress bootstrap after
@@ -387,10 +396,15 @@ class CSingleDataset:
             ).astype(np.float32)
 
         if self.robomimic_absorbing_goals:
-            chunk_rows = np.minimum(idxs[:, None] + offsets[None, :], end_rows[:, None])
-            chunk_valids = (self.dataset['valids'][chunk_rows] > 0).astype(np.float32)
-            batch['valids'] = chunk_valids
-            complete_horizon = np.all(chunk_valids > 0, axis=1)
+            actor_rows = np.minimum(idxs[:, None] + offsets[None, :], end_rows[:, None])
+            actor_valids = (self.dataset['valids'][actor_rows] > 0).astype(np.float32)
+            batch['valids'] = actor_valids
+            if self.config.get('actor_type', 'flow') == 'adaln_zero':
+                batch['actor_action_valids'] = actor_valids
+            critic_offsets = np.arange(horizon, dtype=np.int64)
+            critic_rows = np.minimum(idxs[:, None] + critic_offsets[None, :], end_rows[:, None])
+            critic_valids = (self.dataset['valids'][critic_rows] > 0).astype(np.float32)
+            complete_horizon = np.all(critic_valids > 0, axis=1)
             batch['high_value_critic_valids'] = np.asarray(
                 complete_horizon, dtype=np.float32
             )

@@ -188,6 +188,12 @@ def main(_):
 
     # Set up environment and dataset.
     config = FLAGS.agent
+    config.critic_mode = FLAGS.critic_mode
+    # Keep OGBench and actor-only BC defaults unchanged; the GSR default is the
+    # fixed-task robomimic graph condition introduced for v2.1c.
+    if (config.get('bc_weight_mode', 'none') == 'gsr'
+            and (FLAGS.critic_mode != 'graph' or FLAGS.task_mode != 'robomimic')):
+        config.bc_weight_mode = 'none'
     robomimic_data = None
     if FLAGS.task_mode == 'robomimic':
         if FLAGS.ogbench_dataset_path is not None or FLAGS.dataset_dir is not None:
@@ -195,6 +201,7 @@ def main(_):
         from utils.robomimic import (
             attach_bc_weights,
             attach_graph_targets,
+            default_graph_bc_weights_path,
             load_robomimic_fields,
             make_robomimic_env,
         )
@@ -220,12 +227,22 @@ def main(_):
             _validate_graph_target_level(config, FLAGS.critic_mode, target_h=int(target_meta['h']))
         elif FLAGS.graph_targets is not None or FLAGS.graph_dataset_id is not None:
             raise ValueError('--graph_targets/--graph_dataset_id require --critic_mode=graph')
-        if FLAGS.bc_weights is not None:
+        weight_mode = config.get('bc_weight_mode', 'none')
+        if weight_mode == 'gsr':
+            if FLAGS.bc_weights is not None:
+                raise ValueError("--agent.bc_weight_mode=gsr loads the v2.1b GSR weights by default; omit --bc_weights")
+            if dataset_type != 'mh':
+                raise ValueError('the default GSR actor weights are available for robomimic MH v2.1b subsets')
+            gsr_path = default_graph_bc_weights_path(task)
+            attach_bc_weights(train_data, gsr_path, robomimic_data.dataset_id)
+        elif FLAGS.bc_weights is not None:
+            if weight_mode not in ('graph_adv', 'external'):
+                raise ValueError('--bc_weights requires --agent.bc_weight_mode=graph_adv or external')
             attach_bc_weights(train_data, FLAGS.bc_weights, robomimic_data.dataset_id)
-        if config.get('bc_weight_mode', 'none') == 'graph_adv' and 'bc_weight' not in train_data:
-            raise ValueError("--agent.bc_weight_mode=graph_adv requires --bc_weights")
-        if config.get('bc_weight_mode', 'none') == 'none' and FLAGS.bc_weights is not None:
-            raise ValueError('--bc_weights requires --agent.bc_weight_mode=graph_adv')
+        if weight_mode in ('graph_adv', 'gsr', 'external') and 'bc_weight' not in train_data:
+            raise ValueError(f"--agent.bc_weight_mode={weight_mode} requires actor weights")
+        if weight_mode in ('none', 'gsr') and FLAGS.bc_weights is not None:
+            raise ValueError('--bc_weights conflicts with the selected actor weight mode')
         env = make_robomimic_env(task, seed=FLAGS.seed, dataset_type=dataset_type,
                                  dataset_path=FLAGS.robomimic_dataset_path)
         train_dataset = train_data

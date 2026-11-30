@@ -142,3 +142,49 @@ class ActorVectorField(nn.Module):
         v = self.mlp(inputs)
 
         return v
+
+
+class ActorAdaLNZeroVectorField(nn.Module):
+    """Flow vector field with an AdaLN-Zero residual MLP trunk."""
+
+    hidden_dim: int
+    action_dim: int
+
+    @nn.compact
+    def __call__(self, observations, goals=None, actions=None, times=None, is_encoded=False):
+        if goals is not None:
+            observations = jnp.concatenate([observations, goals], axis=-1)
+        if actions is None or times is None:
+            raise ValueError('AdaLN-Zero flow actor requires actions and times')
+
+        # Continuous sinusoidal embedding: 64 frequencies, sin and cos pairs.
+        freq_idx = jnp.arange(64, dtype=times.dtype)
+        omega = jnp.power(jnp.asarray(10000.0, dtype=times.dtype), -freq_idx / 64.0)
+        phase = 1000.0 * times * omega
+        time_features = jnp.concatenate([jnp.sin(phase), jnp.cos(phase)], axis=-1)
+        time_embed = nn.Dense(256, name='time_dense_0')(time_features)
+        time_embed = nn.silu(time_embed)
+        time_embed = nn.Dense(256, name='time_dense_1')(time_embed)
+        condition = nn.Dense(256, name='condition_dense')(
+            jnp.concatenate([observations, time_embed], axis=-1)
+        )
+        condition = nn.silu(condition)
+
+        x = nn.Dense(self.hidden_dim, name='input_dense')(actions)
+        zero_init = nn.initializers.zeros_init()
+        for layer in range(4):
+            normalized = nn.LayerNorm(use_bias=False, use_scale=False, name=f'block_{layer}_norm')(x)
+            scale = nn.Dense(self.hidden_dim, kernel_init=zero_init, bias_init=zero_init,
+                             name=f'block_{layer}_scale')(condition)
+            bias = nn.Dense(self.hidden_dim, kernel_init=zero_init, bias_init=zero_init,
+                            name=f'block_{layer}_bias')(condition)
+            gate = nn.Dense(self.hidden_dim, kernel_init=zero_init, bias_init=zero_init,
+                            name=f'block_{layer}_gate')(condition)
+            hidden = (1.0 + scale) * normalized + bias
+            hidden = nn.Dense(self.hidden_dim, name=f'block_{layer}_dense_0')(hidden)
+            hidden = nn.gelu(hidden)
+            hidden = nn.Dense(self.hidden_dim, name=f'block_{layer}_dense_1')(hidden)
+            x = x + gate * hidden
+
+        x = nn.LayerNorm(use_bias=False, use_scale=False, name='output_norm')(x)
+        return nn.Dense(self.action_dim, name='output_dense')(x)
