@@ -15,8 +15,10 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def default_graph_bc_weights_path(task: str) -> Path:
     """Return the v2.1b GSR weights used by robomimic graph mode by default."""
+    if task == 'transport':
+        return ROOT / 'outputs' / 'robomimic' / 'transport_mh' / 'v21t_gc' / 'graph' / 'gsr_retrieval_weights.npy'
     if task not in ('can', 'square'):
-        raise ValueError("default GSR actor weights are defined for 'can' and 'square'")
+        raise ValueError("default GSR actor weights are defined for 'can', 'square', and v2.1t-gc Transport")
     return ROOT / 'outputs' / 'robomimic' / f'{task}_mh' / 'v21b' / 'graph' / 'gsr_retrieval_weights.npy'
 
 
