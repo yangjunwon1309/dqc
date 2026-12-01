@@ -490,6 +490,63 @@ class DQCAgent(flax.struct.PyTreeNode):
         selected = flat_proposals[flat_indices, batch_indices].reshape(proposals.shape[1:])
         return selected[..., :action_dim], candidate_prefixes, scores, indices
 
+    @partial(jax.jit, static_argnames="best_of_n_override")
+    def sample_actions_with_scores_and_proposals(
+        self,
+        observations,
+        goals=None,
+        seed=None,
+        best_of_n_override=None,
+    ):
+        """Return selected actions, scores, and full actor proposals.
+
+        Sampling and critic scoring intentionally mirror
+        ``sample_actions_with_scores`` so callers can use the full actor
+        prediction while preserving its candidate and score ordering.
+        """
+        actor_params = self.network.params
+        if self.config.get('actor_type', 'flow') == 'adaln_zero':
+            actor_params = {**self.network.params, 'modules_actor_bc': self.ema_actor_params}
+
+        count = self.config['best_of_n'] if best_of_n_override is None else best_of_n_override
+        action_dim = int(self.config['ac_action_dim'])
+
+        def sample_fn(key):
+            noises = jax.random.normal(
+                key,
+                (*observations.shape[: -len(self.config['ob_dims'])],
+                 int(self.config.get('actor_action_dim', self.config['ac_action_dim']))),
+            )
+            return self.compute_flow_actions(observations, noises, actor_params=actor_params)
+
+        keys = jax.random.split(seed, count)
+        proposals = jax.vmap(sample_fn)(keys)
+        candidate_prefixes = proposals[..., :action_dim]
+
+        if self.config.get('critic_mode', 'td') == 'bc':
+            scores = jnp.zeros((count, *proposals.shape[1:-1]))
+            indices = jnp.zeros(proposals.shape[1:-1], dtype=jnp.int32)
+        else:
+            def score_fn(actions):
+                actions = actions[..., :action_dim]
+                logits = self.network.select('action_critic')(
+                    observations, goals=goals, actions=actions
+                )
+                if self.config['q_agg'] == 'mean':
+                    return logits.mean(axis=0)
+                if self.config['q_agg'] == 'min':
+                    return logits.min(axis=0)
+                raise ValueError(f"unsupported q_agg: {self.config['q_agg']}")
+
+            scores = jax.vmap(score_fn)(proposals)
+            indices = jnp.argmax(scores, axis=0)
+
+        flat_proposals = proposals.reshape((count, -1, proposals.shape[-1]))
+        flat_indices = indices.reshape(-1)
+        batch_indices = jnp.arange(flat_proposals.shape[1])
+        selected = flat_proposals[flat_indices, batch_indices].reshape(proposals.shape[1:])
+        return selected[..., :action_dim], candidate_prefixes, scores, indices, proposals
+
     @jax.jit
     def compute_flow_actions(
         self,
