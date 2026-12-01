@@ -32,9 +32,9 @@ flags.DEFINE_enum('task_mode', 'goal', ['goal', 'single', 'robomimic'], 'Goal-co
 flags.DEFINE_enum('critic_mode', 'td', ['td', 'graph', 'bc'], 'TD bootstrap, fixed graph targets, or actor-only BC.')
 flags.DEFINE_string('graph_targets', None, 'GraphCritic targets.npz/JSON pair for graph critic training.')
 flags.DEFINE_string('graph_dataset_id', None, 'Expected dataset ID recorded in graph target metadata.')
-flags.DEFINE_string('robomimic_task', None, 'robomimic task name: can or square.')
+flags.DEFINE_string('robomimic_task', None, 'robomimic task name.')
 flags.DEFINE_string('robomimic_dataset_path', None, 'Optional robomimic low_dim HDF5 path.')
-flags.DEFINE_enum('robomimic_dataset_type', 'mh', ['mh', 'mg'], 'robomimic dataset family.')
+flags.DEFINE_enum('robomimic_dataset_type', 'mh', ['mh', 'ph', 'mg'], 'robomimic dataset family.')
 flags.DEFINE_string('robomimic_cache_dir', None, 'Optional flattened NPY memmap cache for robomimic data.')
 flags.DEFINE_enum('robomimic_protocol', 'absorbing_goal',
                   ['absorbing_goal', 'legacy_next_observations'],
@@ -207,7 +207,12 @@ def main(_):
         )
         task = FLAGS.robomimic_task or FLAGS.env_name.split('-')[0]
         dataset_type = FLAGS.robomimic_dataset_type
-        if task not in ('can', 'square') or FLAGS.env_name != f'{task}-{dataset_type}-low_dim':
+        supported_task_types = {
+            ('can', 'mh'), ('square', 'mh'), ('can', 'mg'),
+            ('transport', 'mh'), ('tool_hang', 'ph'),
+        }
+        if ((task, dataset_type) not in supported_task_types
+                or FLAGS.env_name != f'{task}-{dataset_type}-low_dim'):
             raise ValueError('--env_name must match --robomimic_task, --robomimic_dataset_type, and low_dim')
         if FLAGS.dataset_size is not None:
             raise ValueError('--dataset_size is not supported for aligned robomimic graph/weight artifacts')
@@ -393,6 +398,7 @@ def main(_):
         # Evaluate agent.
         if (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0
                 and not (FLAGS.task_mode == 'robomimic' and i == 0)):
+            robomimic_eval_started = time.perf_counter()
             renders = []
             eval_metrics = {}
             overall_metrics = defaultdict(list)
@@ -473,6 +479,13 @@ def main(_):
 
             wandb.log(eval_metrics, step=i)
             eval_logger.log(eval_metrics, step=i)
+            if FLAGS.task_mode == 'robomimic' and FLAGS.robomimic_task in ('transport', 'tool_hang'):
+                timing_path = os.path.join(FLAGS.save_dir, 'evaluation_wall_times.jsonl')
+                with open(timing_path, 'a', encoding='utf-8') as timing_file:
+                    timing_file.write(json.dumps({
+                        'step': int(i), 'episodes': int(FLAGS.eval_episodes),
+                        'seconds': float(time.perf_counter() - robomimic_eval_started),
+                    }, sort_keys=True) + '\n')
 
         # Save agent.
         if i % FLAGS.save_interval == 0:

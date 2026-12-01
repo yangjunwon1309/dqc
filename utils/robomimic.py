@@ -37,10 +37,17 @@ def load_robomimic_fields(task: str, dataset_path: str | None = None, *,
         from graphcritic.envs.robomimic import load_robomimic_mg
         data = load_robomimic_mg(task, dataset_path, cache_dir=cache_dir)
     elif dataset_type == 'mh':
-        from graphcritic.envs.robomimic import load_robomimic_mh
-        data = load_robomimic_mh(task, dataset_path)
+        if task == 'transport':
+            from graphcritic.envs.robomimic import load_robomimic_task
+            data = load_robomimic_task(task, dataset_type, dataset_path, cache_dir=cache_dir)
+        else:
+            from graphcritic.envs.robomimic import load_robomimic_mh
+            data = load_robomimic_mh(task, dataset_path)
+    elif dataset_type == 'ph':
+        from graphcritic.envs.robomimic import load_robomimic_task
+        data = load_robomimic_task(task, dataset_type, dataset_path, cache_dir=cache_dir)
     else:
-        raise ValueError("robomimic dataset_type must be 'mh' or 'mg'")
+        raise ValueError("robomimic dataset_type must be 'mh', 'ph', or 'mg'")
     n = len(data.observations)
     base = {
         "observations": np.asarray(data.observations, dtype=np.float32),
@@ -188,6 +195,8 @@ def make_robomimic_env(task: str, seed: int = 0, *, dataset_type: str = 'mh',
         raise RuntimeError(f"cannot load QC robomimic environment adapter: {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if dataset_type == 'mh' and task in ('can', 'square'):
+        return module.make_env(f"{task}-mh-low_dim", seed=seed)
     if dataset_type == 'mg':
         from robomimic.utils import env_utils as EnvUtils
         from robomimic.utils import file_utils as FileUtils
@@ -197,10 +206,25 @@ def make_robomimic_env(task: str, seed: int = 0, *, dataset_type: str = 'mh',
             env_meta=env_meta, render=False, render_offscreen=False
         )
         env = module.RobomimicLowdimWrapper(
-            base, low_dim_keys=module.low_dim_keys['low_dim'], max_episode_length=400
+            base, low_dim_keys=module.low_dim_keys_for_env(f"{task}-mg-low_dim"),
+            max_episode_length=400,
         )
         env.seed(seed)
-    else:
-        env = module.make_env(f"{task}-mh-low_dim", seed=seed)
+        return env
+    from robomimic.utils import env_utils as EnvUtils
+    from robomimic.utils import file_utils as FileUtils
+    filename = 'low_dim_v15.hdf5'
+    selected = Path(dataset_path or Path.home() / '.robomimic' / task / dataset_type / filename)
+    env_meta = FileUtils.get_env_metadata_from_dataset(str(selected))
+    base = EnvUtils.create_env_from_metadata(
+        env_meta=env_meta, render=False, render_offscreen=False
+    )
+    env_name = f"{task}-{dataset_type}-low_dim"
+    max_episode_length = module._get_max_episode_length(env_name)
+    env = module.RobomimicLowdimWrapper(
+        base, low_dim_keys=module.low_dim_keys_for_env(env_name),
+        max_episode_length=max_episode_length,
+    )
+    env.seed(seed)
     return env
 
