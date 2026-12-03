@@ -292,12 +292,20 @@ class DQCAgent(flax.struct.PyTreeNode):
 
         pred = self.network.select('actor_bc')(batch['observations'], actions=x_t, times=t, params=grad_params)
         if self.config.get('actor_type', 'flow') == 'adaln_zero':
-            pred = pred.reshape((batch_size, int(self.config['actor_pred_horizon']), action_dim))
-            vel = vel.reshape((batch_size, int(self.config['actor_pred_horizon']), action_dim))
+            if x_1.shape[-1] % action_dim:
+                raise ValueError('actor action target width is not divisible by action_dim')
+            actor_horizon = x_1.shape[-1] // action_dim
+            pred = pred.reshape((batch_size, actor_horizon, action_dim))
+            vel = vel.reshape((batch_size, actor_horizon, action_dim))
             step_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
             step_valid = jnp.asarray(
                 batch.get('actor_action_valids', jnp.ones_like(step_loss)), dtype=jnp.float32
             )
+            if step_valid.shape[-1] < step_loss.shape[-1]:
+                raise ValueError(
+                    'actor_action_valids is shorter than the actor action target horizon'
+                )
+            step_valid = step_valid[:, :step_loss.shape[-1]]
             row_loss = jnp.mean(step_loss * step_valid, axis=-1)
         else:
             row_loss = jnp.mean(jnp.square(pred - vel), axis=-1)
