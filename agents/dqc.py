@@ -14,7 +14,7 @@ from utils.networks import GCValue, MLP, ActorVectorField, ActorAdaLNZeroVectorF
 
 def actor_warmup_cosine_lr(step, peak_lr=3e-4, warmup_steps=500,
                            total_steps=300_000):
-    """Actor-only linear warmup followed by cosine decay to zero."""
+    """Linear warmup followed by cosine decay to zero, shared by actor and critic."""
     step = jnp.minimum(jnp.asarray(step, dtype=jnp.float32), float(total_steps))
     warmup = float(warmup_steps)
     total = float(total_steps)
@@ -27,16 +27,21 @@ def actor_warmup_cosine_lr(step, peak_lr=3e-4, warmup_steps=500,
 
 
 def _make_actor_critic_optimizer(params, config):
-    """Build the ordinary DQC optimizer, optionally with an actor-only LR schedule."""
-    schedule = config.get('actor_lr_schedule', 'constant')
-    if schedule == 'constant':
-        return optax.adam(learning_rate=config['lr'])
-    if schedule != 'warmup_cosine_500_300000':
+    """Build the DQC optimizer with independent opt-in actor and critic schedules."""
+    actor_schedule_kind = config.get('actor_lr_schedule', 'constant')
+    critic_schedule_kind = config.get('critic_lr_schedule', 'constant')
+    if actor_schedule_kind not in ('constant', 'warmup_cosine_500_300000'):
         raise ValueError(
             "agent.actor_lr_schedule must be 'constant' or 'warmup_cosine_500_300000'"
         )
+    if critic_schedule_kind not in ('constant', 'warmup_cosine'):
+        raise ValueError(
+            "agent.critic_lr_schedule must be 'constant' or 'warmup_cosine'"
+        )
+    if actor_schedule_kind == 'constant' and critic_schedule_kind == 'constant':
+        return optax.adam(learning_rate=config['lr'])
     if 'modules_actor_bc' not in params:
-        raise ValueError('actor learning-rate schedule requires modules_actor_bc parameters')
+        raise ValueError('scheduled DQC optimizer requires modules_actor_bc parameters')
     labels = jax.tree_util.tree_map(lambda _: 'critic', params)
     frozen_labels = isinstance(labels, flax.core.FrozenDict)
     if frozen_labels:
@@ -46,13 +51,24 @@ def _make_actor_critic_optimizer(params, config):
     )
     if frozen_labels:
         labels = flax.core.freeze(labels)
-    actor_schedule = lambda count: actor_warmup_cosine_lr(
-        count, peak_lr=float(config['lr']), warmup_steps=500, total_steps=300_000
-    )
+    if actor_schedule_kind == 'warmup_cosine_500_300000':
+        actor_lr = lambda count: actor_warmup_cosine_lr(
+            count, peak_lr=float(config['lr']), warmup_steps=500, total_steps=300_000
+        )
+        actor_optimizer = optax.adam(learning_rate=actor_lr)
+    else:
+        actor_optimizer = optax.adam(learning_rate=config['lr'])
+    if critic_schedule_kind == 'warmup_cosine':
+        critic_lr = lambda count: actor_warmup_cosine_lr(
+            count, peak_lr=float(config['lr']), warmup_steps=500, total_steps=300_000
+        )
+        critic_optimizer = optax.adam(learning_rate=critic_lr)
+    else:
+        critic_optimizer = optax.adam(learning_rate=config['lr'])
     return optax.multi_transform(
         {
-            'actor': optax.adam(learning_rate=actor_schedule),
-            'critic': optax.adam(learning_rate=config['lr']),
+            'actor': actor_optimizer,
+            'critic': critic_optimizer,
         },
         labels,
     )
@@ -85,6 +101,8 @@ def _validate_agent_config(config):
                 "agent.graph_target_level='action' requires "
                 'backup_horizon=policy_chunk_size=5'
             )
+    if config.get('critic_ema', False) and config.get('critic_mode', 'td') != 'graph':
+        raise ValueError('agent.critic_ema=True currently requires critic_mode=graph')
     bc_weight_mode = config.get('bc_weight_mode', 'none')
     if bc_weight_mode not in ('none', 'graph_adv', 'external', 'gsr'):
         raise ValueError("agent.bc_weight_mode must be 'none', 'graph_adv', 'external', or 'gsr'")
@@ -363,6 +381,24 @@ class DQCAgent(flax.struct.PyTreeNode):
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
         if self.config.get('critic_mode', 'td') == 'td':
             self.target_update(new_network, 'action_critic')
+        if self.config.get('critic_ema', False):
+            # In graph mode the target action critic is not used by the loss. Reuse
+            # its existing checkpointed parameter tree as the evaluation EMA so
+            # legacy checkpoint structure remains compatible.
+            was_frozen = isinstance(new_network.params, flax.core.FrozenDict)
+            params = flax.core.unfreeze(new_network.params) if was_frozen else dict(new_network.params)
+            current = params['modules_action_critic']
+            ema = params['modules_target_action_critic']
+            decay = self.ema_decay(new_network.step - 1)
+            params['modules_target_action_critic'] = jax.tree_util.tree_map(
+                lambda old, value: decay * old + (1.0 - decay) * value,
+                ema,
+                current,
+            )
+            new_network = new_network.replace(
+                params=flax.core.freeze(params) if was_frozen else params
+            )
+            info['critic/ema_decay'] = decay
         ema_actor_params = self.ema_actor_params
         ema_updates = self.ema_updates
         if self.config.get('actor_type', 'flow') == 'adaln_zero':
@@ -733,7 +769,9 @@ def get_config():
             bc_weight_mode='gsr',               # Default robomimic graph actor weights; AWR is explicit graph_adv.
             actor_type='flow',                  # Flow actor or AdaLN-Zero residual flow actor.
             actor_pred_horizon=0,               # 0 uses policy_chunk_size; AdaLN-Zero can predict longer chunks.
-            actor_lr_schedule='constant',       # Optional actor-only schedule; critics retain lr.
+            actor_lr_schedule='constant',       # Optional actor schedule; independent of critic schedule.
+            critic_lr_schedule='constant',      # Optional critic schedule: constant or warmup_cosine.
+            critic_ema=False,                   # Store a graph-mode evaluation EMA in target_action_critic.
         )
     )
     return config
